@@ -1,0 +1,303 @@
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timezone
+from pathlib import Path
+from herbie import Herbie
+
+# --- Configuration Constants ---
+STATION_NAME = "KGRK"
+LATITUDE = 31.0672
+LONGITUDE = -97.8289
+
+TARGET_HEIGHTS_FT = [
+    300, 500, 800, 1000, 1200, 1500,
+    2000, 2500, 4000, 5000, 7000
+]
+
+PRESSURE_LEVELS = [
+    1000, 975, 950, 925, 900, 875, 850,
+    825, 800, 775, 750, 725, 700
+]
+
+MAX_CLEAR_SPREAD_C = 5.0
+API_URL = "https://api.open-meteo.com/v1/gfs"
+
+# --- Helper Functions ---
+def latest_model_cycle() -> datetime:
+    """Round backward to the latest likely available HRRR cycle."""
+    now = datetime.now(timezone.utc)
+
+    # Allow time for the newest model files to become available.
+    # Convert to pandas Timestamp before removing timezone information
+    # to prevent comparison errors in Herbie.
+    return pd.Timestamp(now.replace(minute=0, second=0, microsecond=0) - pd.Timedelta(hours=2)).tz_localize(None)
+
+def download_hrrr_profile():
+    cycle = latest_model_cycle()
+
+    hrrr = Herbie(
+        cycle,
+        model="hrrr",
+        product="prs",
+        fxx=0,
+    )
+
+    # Exact search strings may need adjustment after inspecting
+    # the current HRRR GRIB inventory.
+    ds_temperature = hrrr.xarray("TMP:.*mb")
+    temperature_data = ds_temperature['t'] # Changed from 'tmp' to 't'
+
+    ds_relative_humidity = hrrr.xarray("RH:.*mb")
+    relative_humidity_data = ds_relative_humidity['r'] # Changed from 'rh' to 'r'
+
+    ds_height = hrrr.xarray("HGT:.*mb")
+    height_data = ds_height['gh'] # Assuming 'gh' is the data variable name
+
+    ds_vertical_velocity = hrrr.xarray("VVEL:.*mb")
+    vertical_velocity_data = ds_vertical_velocity['w'] # Changed from 'vvel' to 'w'
+
+    return temperature_data, relative_humidity_data, height_data, vertical_velocity_data
+
+def cloud_fraction_from_spread(spread_c):
+    """
+    Estimate sky-cover fraction from temperature-dewpoint
+    spread without applying an RH threshold.
+
+    0.0 = clear
+    1.0 = fully covered
+    """
+
+    if pd.isna(spread_c):
+        return np.nan
+
+    # Prevent a negative spread caused by model/interpolation noise.
+    spread_c = max(0.0, float(spread_c))
+
+    estimated_fraction = (
+        1.0 - spread_c / MAX_CLEAR_SPREAD_C
+    )
+
+    return float(
+        np.clip(estimated_fraction, 0.0, 1.0)
+    )
+
+def coverage_from_fraction(cloud_fraction):
+    if pd.isna(cloud_fraction):
+        return "NO DATA"
+
+    if cloud_fraction < 0.05:
+        return "CLR"
+
+    if cloud_fraction < 0.25:
+        return "FEW"
+
+    if cloud_fraction < 0.50:
+        return "SCT"
+
+    if cloud_fraction < 0.87:
+        return "BKN"
+
+    return "OVC"
+
+def create_level_code(row):
+    if row["coverage"] == "NO DATA":
+        return "NO DATA"
+
+    if row["coverage"] == "CLR":
+        return "CLR"
+
+    height_code = int(
+        round(row["height_ft_agl"] / 100)
+    )
+
+    return f"{row['coverage']}{height_code:03d}"
+
+# --- Main Script Logic ---
+print("Starting weather data generation script...")
+
+# 1. Prepare hourly variables for GFS API
+hourly_variables = [
+    "temperature_2m",
+    "dew_point_2m"
+]
+
+for pressure in PRESSURE_LEVELS:
+    hourly_variables.append(f"temperature_{pressure}hPa")
+    hourly_variables.append(f"dew_point_{pressure}hPa")
+    hourly_variables.append(f"geopotential_height_{pressure}hPa")
+
+# 2. Fetch GFS data
+print(f"Fetching GFS data for {STATION_NAME} (Lat: {LATITUDE}, Lon: {LONGITUDE})...")
+parameters = {
+    "latitude": LATITUDE,
+    "longitude": LONGITUDE,
+    "hourly": ",".join(hourly_variables),
+    "temperature_unit": "celsius",
+    "forecast_days": 1,
+    "timezone": "UTC"
+}
+
+try:
+    response = requests.get(
+        API_URL,
+        params=parameters,
+        timeout=60
+    )
+    response.raise_for_status()
+    weather_data = response.json()
+    print("GFS data downloaded successfully.")
+    print("Model elevation:", weather_data.get("elevation"), "meters")
+except requests.exceptions.RequestException as e:
+    print(f"Error fetching GFS data: {e}")
+    exit()
+
+# 3. Determine profile time
+hourly = weather_data["hourly"]
+times = pd.to_datetime(hourly["time"], utc=True)
+current_utc = pd.Timestamp.now(tz="UTC")
+profile_index = int(
+    np.argmin(abs(times - current_utc))
+)
+profile_time = times[profile_index]
+print("Selected GFS valid time:", profile_time)
+
+# 4. Build atmospheric profile DataFrame
+station_elevation_m = float(weather_data["elevation"])
+profile_rows = []
+
+# Add surface information as the bottom of the profile.
+profile_rows.append({
+    "pressure_hpa": np.nan,
+    "height_msl_m": station_elevation_m + 2,
+    "height_agl_ft": 2 * 3.28084,
+    "temperature_c": hourly["temperature_2m"][profile_index],
+    "dewpoint_c": hourly["dew_point_2m"][profile_index]
+})
+
+# Add pressure-level information.
+for pressure in PRESSURE_LEVELS:
+    temperature = hourly[
+        f"temperature_{pressure}hPa"
+    ][profile_index]
+
+    dewpoint = hourly[
+        f"dew_point_{pressure}hPa"
+    ][profile_index]
+
+    height_msl = hourly[
+        f"geopotential_height_{pressure}hPa"
+    ][profile_index]
+
+    if (
+        temperature is None
+        or dewpoint is None
+        or height_msl is None
+    ):
+        continue
+
+    height_agl_m = height_msl - station_elevation_m
+    height_agl_ft = height_agl_m * 3.28084
+
+    # Ignore pressure levels below the model ground.
+    if height_agl_ft < 0:
+        continue
+
+    profile_rows.append({
+        "pressure_hpa": pressure,
+        "height_msl_m": height_msl,
+        "height_agl_ft": height_agl_ft,
+        "temperature_c": temperature,
+        "dewpoint_c": dewpoint
+    })
+
+profile = pd.DataFrame(profile_rows)
+profile = profile.sort_values("height_agl_ft")
+profile["dewpoint_spread_c"] = (
+    profile["temperature_c"] - profile["dewpoint_c"]
+)
+
+# 5. Interpolate to target heights and calculate cloud properties
+target_heights = np.array(
+    TARGET_HEIGHTS_FT,
+    dtype=float
+)
+model_heights = profile["height_agl_ft"].to_numpy()
+model_temperatures = profile["temperature_c"].to_numpy()
+model_dewpoints = profile["dewpoint_c"].to_numpy()
+
+interpolated_temperature = np.interp(
+    target_heights,
+    model_heights,
+    model_temperatures,
+    left=np.nan,
+    right=np.nan
+)
+interpolated_dewpoint = np.interp(
+    target_heights,
+    model_heights,
+    model_dewpoints,
+    left=np.nan,
+    right=np.nan
+)
+
+cloud_levels = pd.DataFrame({
+    "height_ft_agl": target_heights,
+    "temperature_c": interpolated_temperature,
+    "dewpoint_c": interpolated_dewpoint
+})
+cloud_levels["dewpoint_spread_c"] = (
+    cloud_levels["temperature_c"]
+    - cloud_levels["dewpoint_c"]
+)
+
+cloud_levels["estimated_cloud_fraction"] = (
+    cloud_levels["dewpoint_spread_c"].apply(
+        cloud_fraction_from_spread
+    )
+)
+cloud_levels["estimated_cloud_percent"] = (
+    cloud_levels["estimated_cloud_fraction"] * 100
+)
+cloud_levels["coverage"] = (
+    cloud_levels["estimated_cloud_fraction"].apply(
+        coverage_from_fraction
+    )
+)
+cloud_levels["level_code"] = cloud_levels.apply(
+    create_level_code,
+    axis=1
+)
+
+# 6. Estimate ceiling
+ceiling_layers = cloud_levels[
+    cloud_levels["coverage"].isin(["BKN", "OVC"])
+].sort_values("height_ft_agl")
+
+if ceiling_layers.empty:
+    estimated_ceiling = (
+        "No BKN or OVC ceiling estimated"
+    )
+else:
+    lowest_ceiling = ceiling_layers.iloc[0]
+    estimated_ceiling = lowest_ceiling["level_code"]
+
+# 7. Save to CSV
+output_file = (
+    f"{STATION_NAME}_dewpoint_cloud_profile.csv"
+)
+
+cloud_levels.to_csv(
+    output_file,
+    index=False
+)
+
+print("------------------------------------------")
+print("Weather Data Generation Complete!")
+print("Station:", STATION_NAME)
+print("Valid time:", profile_time)
+print("Estimated ceiling:", estimated_ceiling)
+print("Saved data to:", Path(output_file).absolute())
+print("------------------------------------------")
+
+
